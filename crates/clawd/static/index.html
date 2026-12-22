@@ -13,7 +13,7 @@
         <div class="brand-mark">🦞</div>
         <div>
           <div class="brand">Claw Offline</div>
-          <div class="brand-sub">Local coding assistant</div>
+          <div class="brand-sub">Local AI assistant</div>
         </div>
       </div>
 
@@ -31,6 +31,10 @@
         </label>
       </div>
 
+      <section id="image-library-panel" class="status-card" hidden>
+        <div class="library-header"><span class="status-title">Image library</span><button id="refresh-images" type="button" class="secondary small">Refresh</button></div>
+        <div id="image-library" class="image-library"></div>
+      </section>
       <button id="clear-chat" class="secondary full-width">Clear chat</button>
       <p class="hint">This UI talks to <code>/v1/messages</code>. Use Ctrl+Enter to send. Code blocks include one-click copy.</p>
     </aside>
@@ -38,8 +42,8 @@
     <main class="chat-shell">
       <header class="chat-header">
         <div>
-          <h1>Offline coding assistant</h1>
-          <p>Readable markdown, wrapped code blocks, and cleaner copy-friendly output.</p>
+          <h1>Offline AI assistant</h1>
+          <p>Chat, generate images, edit references, and inspect pictures locally.</p>
         </div>
       </header>
 
@@ -48,6 +52,20 @@
       <section id="messages" class="messages"></section>
 
       <form id="composer" class="composer">
+        <div id="image-controls" hidden>
+          <div class="image-toolbar">
+            <label>Mode <select id="image-mode"><option value="chat">Agent chat</option><option value="generate">Generate image</option><option value="edit">Edit image</option><option value="inspect">Inspect image</option></select></label>
+            <label class="upload-label">Attach images <input id="image-upload" type="file" accept="image/png,image/jpeg,image/webp" multiple></label>
+            <div id="image-settings" hidden>
+              <label>Width <input id="image-width" type="number" min="256" max="1536" step="32" value="1024"></label>
+              <label>Height <input id="image-height" type="number" min="256" max="1536" step="32" value="1024"></label>
+              <label>Steps <input id="image-steps" type="number" min="1" max="60" value="30"></label>
+              <label>Seed <input id="image-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label>
+            </div>
+          </div>
+          <div id="image-references" class="image-references" aria-label="Selected references"></div>
+          <div id="image-status" class="small-note" aria-live="polite"></div>
+        </div>
         <label for="prompt" class="sr-only">Message</label>
         <textarea id="prompt" rows="8" placeholder="Ask about Rust, debugging, assembly, refactors, APIs, or paste code here…"></textarea>
         <div class="composer-actions">

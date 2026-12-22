@@ -468,10 +468,6 @@ mod tests {
         }
     }
 
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_env_lock()
-    }
-
     fn temp_config_home() -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "runtime-oauth-test-{}-{}",
@@ -539,9 +535,13 @@ mod tests {
 
     #[test]
     fn oauth_credentials_round_trip_and_clear_preserves_other_fields() {
-        let _guard = env_lock();
-        let config_home = temp_config_home();
-        std::env::set_var("CLAUDE_CONFIG_HOME", &config_home);
+        const NAME: &str = "oauth::tests::oauth_credentials_round_trip_and_clear_preserves_other_fields";
+        if !crate::in_isolated_test(NAME) {
+            let config_home = temp_config_home();
+            crate::run_isolated_test(NAME, |cmd| { cmd.env("CLAUDE_CONFIG_HOME", &config_home); });
+            std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
+            return;
+        }
         let path = credentials_path().expect("credentials path");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
         std::fs::write(&path, "{\"other\":\"value\"}\n").expect("seed credentials");
@@ -566,9 +566,6 @@ mod tests {
         let cleared = std::fs::read_to_string(&path).expect("read cleared file");
         assert!(cleared.contains("\"other\": \"value\""));
         assert!(!cleared.contains("\"oauth\""));
-
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
-        std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
     }
 
     #[test]

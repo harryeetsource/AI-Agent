@@ -509,10 +509,6 @@ mod tests {
         std::env::temp_dir().join(format!("runtime-prompt-{nanos}"))
     }
 
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_env_lock()
-    }
-
     #[test]
     fn discovers_instruction_files_from_ancestor_chain() {
         let root = temp_dir();
@@ -666,22 +662,25 @@ mod tests {
 
     #[test]
     fn load_system_prompt_reads_claude_files_and_config() {
-        let root = temp_dir();
-        fs::create_dir_all(root.join(".claude")).expect("claude dir");
-        fs::write(root.join("CLAUDE.md"), "Project rules").expect("write instructions");
-        fs::write(
-            root.join(".claude").join("settings.json"),
-            r#"{"permissionMode":"acceptEdits"}"#,
-        )
-        .expect("write settings");
+        const NAME: &str = "prompt::tests::load_system_prompt_reads_claude_files_and_config";
+        if !crate::in_isolated_test(NAME) {
+            let root = temp_dir();
+            fs::create_dir_all(root.join(".claude")).expect("claude dir");
+            fs::write(root.join("CLAUDE.md"), "Project rules").expect("write instructions");
+            fs::write(
+                root.join(".claude").join("settings.json"),
+                r#"{"permissionMode":"acceptEdits"}"#,
+            )
+            .expect("write settings");
 
-        let _guard = env_lock();
-        let previous = std::env::current_dir().expect("cwd");
-        let original_home = std::env::var("HOME").ok();
-        let original_claude_home = std::env::var("CLAUDE_CONFIG_HOME").ok();
-        std::env::set_var("HOME", &root);
-        std::env::set_var("CLAUDE_CONFIG_HOME", root.join("missing-home"));
-        std::env::set_current_dir(&root).expect("change cwd");
+            crate::run_isolated_test(NAME, |cmd| {
+                cmd.env("HOME", &root).env("CLAUDE_CONFIG_HOME", root.join("missing-home"))
+                    .current_dir(&root);
+            });
+            fs::remove_dir_all(root).expect("cleanup temp dir");
+            return;
+        }
+        let root = std::env::current_dir().expect("isolated cwd");
         let prompt = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8")
             .expect("system prompt should load")
             .join(
@@ -689,21 +688,8 @@ mod tests {
 
 ",
             );
-        std::env::set_current_dir(previous).expect("restore cwd");
-        if let Some(value) = original_home {
-            std::env::set_var("HOME", value);
-        } else {
-            std::env::remove_var("HOME");
-        }
-        if let Some(value) = original_claude_home {
-            std::env::set_var("CLAUDE_CONFIG_HOME", value);
-        } else {
-            std::env::remove_var("CLAUDE_CONFIG_HOME");
-        }
-
         assert!(prompt.contains("Project rules"));
         assert!(prompt.contains("permissionMode"));
-        fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
     #[test]

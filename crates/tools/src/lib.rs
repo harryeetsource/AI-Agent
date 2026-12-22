@@ -1,3 +1,5 @@
+pub mod image_generation;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -292,7 +294,7 @@ fn permission_mode_from_plugin_tool(value: &str) -> Result<PermissionMode, Strin
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn mvp_tool_specs() -> Vec<ToolSpec> {
-    vec![
+    let mut specs = vec![
         ToolSpec {
             name: "bash",
             description: "Execute a shell command in the current workspace.",
@@ -611,11 +613,20 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
             }),
             required_permission: PermissionMode::DangerFullAccess,
         },
-    ]
+    ];
+    if image_generation::enabled() {
+        specs.push(image_generation::spec());
+        specs.push(image_generation::edit_spec());
+        if image_generation::vision_enabled() { specs.push(image_generation::inspect_spec()); }
+    }
+    specs
 }
 
 pub fn execute_tool(name: &str, input: &Value) -> Result<String, String> {
     match name {
+        image_generation::TOOL_NAME => image_generation::execute(input),
+        image_generation::EDIT_TOOL => image_generation::execute_edit(input),
+        image_generation::INSPECT_TOOL => image_generation::execute_inspect(input),
         "bash" => from_value::<BashCommandInput>(input).and_then(run_bash),
         "read_file" => from_value::<ReadFileInput>(input).and_then(run_read_file),
         "write_file" => from_value::<WriteFileInput>(input).and_then(run_write_file),
@@ -2984,12 +2995,23 @@ fn detect_powershell_shell() -> std::io::Result<&'static str> {
 }
 
 fn command_exists(command: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-lc")
-        .arg(format!("command -v {command} >/dev/null 2>&1"))
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    let Some(path) = std::env::var_os("PATH") else { return false; };
+    std::env::split_paths(&path).any(|dir| {
+        #[cfg(windows)]
+        let candidate = dir.join(format!("{command}.exe"));
+        #[cfg(not(windows))]
+        let candidate = dir.join(command);
+        candidate.metadata().is_ok_and(|meta| {
+            if !meta.is_file() { return false; }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            { true }
+        })
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3209,6 +3231,26 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    // Rust 2024 forbids unsynchronized mutations of the process environment.
+    // Execute environment-dependent tests in a fresh test process instead.
+    fn in_isolated_test(name: &str) -> bool {
+        std::env::var("CLAW_TEST_CHILD").is_ok_and(|value| value == name)
+    }
+
+    fn run_isolated_test(name: &str, configure: impl FnOnce(&mut std::process::Command)) {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"));
+        child.args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("CLAW_TEST_CHILD", name);
+        configure(&mut child);
+        let output = child.output().expect("spawn isolated test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test") && stdout.contains("1 passed"),
+            "isolated test {name} failed: {}\n{stdout}\n{stderr}", output.status
+        );
+    }
+
     fn temp_path(name: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3218,6 +3260,8 @@ mod tests {
     }
 
     fn make_executable(path: &PathBuf) {
+        #[cfg(not(unix))]
+        let _ = path;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3497,24 +3541,27 @@ mod tests {
 
     #[test]
     fn web_search_extracts_and_filters_results() {
-        let server = TestServer::spawn(Arc::new(|request_line: &str| {
-            assert!(request_line.contains("GET /search?q=rust+web+search "));
-            HttpResponse::html(
-                200,
-                "OK",
-                r#"
+        const NAME: &str = "tests::web_search_extracts_and_filters_results";
+        if !in_isolated_test(NAME) {
+            let server = TestServer::spawn(Arc::new(|request_line: &str| {
+                assert!(request_line.contains("GET /search?q=rust+web+search "));
+                HttpResponse::html(
+                    200,
+                    "OK",
+                    r#"
                 <html><body>
                   <a class="result__a" href="https://docs.rs/reqwest">Reqwest docs</a>
                   <a class="result__a" href="https://example.com/blocked">Blocked result</a>
                 </body></html>
                 "#,
-            )
-        }));
+                )
+            }));
 
-        std::env::set_var(
-            "CLAWD_WEB_SEARCH_BASE_URL",
-            format!("http://{}/search", server.addr()),
-        );
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("CLAWD_WEB_SEARCH_BASE_URL", format!("http://{}/search", server.addr()));
+            });
+            return;
+        }
         let result = execute_tool(
             "WebSearch",
             &json!({
@@ -3524,7 +3571,6 @@ mod tests {
             }),
         )
         .expect("WebSearch should succeed");
-        std::env::remove_var("CLAWD_WEB_SEARCH_BASE_URL");
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
         assert_eq!(output["query"], "rust web search");
@@ -3541,28 +3587,37 @@ mod tests {
 
     #[test]
     fn web_search_handles_generic_links_and_invalid_base_url() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let server = TestServer::spawn(Arc::new(|request_line: &str| {
-            assert!(request_line.contains("GET /fallback?q=generic+links "));
-            HttpResponse::html(
-                200,
-                "OK",
-                r#"
+        const NAME: &str = "tests::web_search_handles_generic_links_and_invalid_base_url";
+        if !in_isolated_test(NAME) {
+            let server = TestServer::spawn(Arc::new(|request_line: &str| {
+                assert!(request_line.contains("GET /fallback?q=generic+links "));
+                HttpResponse::html(
+                    200,
+                    "OK",
+                    r#"
                 <html><body>
                   <a href="https://example.com/one">Example One</a>
                   <a href="https://example.com/one">Duplicate Example One</a>
                   <a href="https://docs.rs/tokio">Tokio Docs</a>
                 </body></html>
                 "#,
-            )
-        }));
+                )
+            }));
 
-        std::env::set_var(
-            "CLAWD_WEB_SEARCH_BASE_URL",
-            format!("http://{}/fallback", server.addr()),
-        );
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("CLAWD_WEB_SEARCH_BASE_URL", format!("http://{}/fallback", server.addr()));
+            });
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("CLAWD_WEB_SEARCH_BASE_URL", "://bad-base-url");
+            });
+            return;
+        }
+        if std::env::var("CLAWD_WEB_SEARCH_BASE_URL").is_ok_and(|value| value == "://bad-base-url") {
+            let error = execute_tool("WebSearch", &json!({ "query": "generic links" }))
+                .expect_err("invalid base URL should fail");
+            assert!(error.contains("relative URL without a base") || error.contains("empty host"));
+            return;
+        }
         let result = execute_tool(
             "WebSearch",
             &json!({
@@ -3570,7 +3625,6 @@ mod tests {
             }),
         )
         .expect("WebSearch fallback parsing should succeed");
-        std::env::remove_var("CLAWD_WEB_SEARCH_BASE_URL");
 
         let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
         let results = output["results"].as_array().expect("results array");
@@ -3582,21 +3636,19 @@ mod tests {
         assert_eq!(content.len(), 2);
         assert_eq!(content[0]["url"], "https://example.com/one");
         assert_eq!(content[1]["url"], "https://docs.rs/tokio");
-
-        std::env::set_var("CLAWD_WEB_SEARCH_BASE_URL", "://bad-base-url");
-        let error = execute_tool("WebSearch", &json!({ "query": "generic links" }))
-            .expect_err("invalid base URL should fail");
-        std::env::remove_var("CLAWD_WEB_SEARCH_BASE_URL");
-        assert!(error.contains("relative URL without a base") || error.contains("empty host"));
     }
 
     #[test]
     fn todo_write_persists_and_returns_previous_state() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let path = temp_path("todos.json");
-        std::env::set_var("CLAWD_TODO_STORE", &path);
+        const NAME: &str = "tests::todo_write_persists_and_returns_previous_state";
+        if !in_isolated_test(NAME) {
+            let path = temp_path("todos.json");
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("CLAWD_TODO_STORE", &path);
+            });
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
 
         let first = execute_tool(
             "TodoWrite",
@@ -3622,8 +3674,6 @@ mod tests {
             }),
         )
         .expect("TodoWrite should succeed");
-        std::env::remove_var("CLAWD_TODO_STORE");
-        let _ = std::fs::remove_file(path);
 
         let second_output: serde_json::Value = serde_json::from_str(&second).expect("valid json");
         assert_eq!(
@@ -3639,11 +3689,15 @@ mod tests {
 
     #[test]
     fn todo_write_rejects_invalid_payloads_and_sets_verification_nudge() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let path = temp_path("todos-errors.json");
-        std::env::set_var("CLAWD_TODO_STORE", &path);
+        const NAME: &str = "tests::todo_write_rejects_invalid_payloads_and_sets_verification_nudge";
+        if !in_isolated_test(NAME) {
+            let path = temp_path("todos-errors.json");
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("CLAWD_TODO_STORE", &path);
+            });
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
 
         let empty = execute_tool("TodoWrite", &json!({ "todos": [] }))
             .expect_err("empty todos should fail");
@@ -3683,8 +3737,6 @@ mod tests {
             }),
         )
         .expect("completed todos should succeed");
-        std::env::remove_var("CLAWD_TODO_STORE");
-        let _ = fs::remove_file(path);
 
         let output: serde_json::Value = serde_json::from_str(&nudge).expect("valid json");
         assert_eq!(output["verificationNudgeNeeded"], true);
@@ -3763,11 +3815,15 @@ mod tests {
 
     #[test]
     fn agent_persists_handoff_metadata() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = temp_path("agent-store");
-        std::env::set_var("CLAWD_AGENT_STORE", &dir);
+        const NAME: &str = "tests::agent_persists_handoff_metadata";
+        if !in_isolated_test(NAME) {
+            let dir = temp_path("agent-store");
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("CLAWD_AGENT_STORE", &dir);
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         let captured = Arc::new(Mutex::new(None::<AgentJob>));
         let captured_for_spawn = Arc::clone(&captured);
 
@@ -3787,7 +3843,6 @@ mod tests {
             },
         )
         .expect("Agent should succeed");
-        std::env::remove_var("CLAWD_AGENT_STORE");
 
         assert_eq!(manifest.name, "ship-audit");
         assert_eq!(manifest.subagent_type.as_deref(), Some("Explore"));
@@ -3835,16 +3890,20 @@ mod tests {
         .expect("Agent should normalize explicit names");
         let named_output: serde_json::Value = serde_json::from_str(&named).expect("valid json");
         assert_eq!(named_output["name"], "ship-audit");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn agent_fake_runner_can_persist_completion_and_failure() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = temp_path("agent-runner");
-        std::env::set_var("CLAWD_AGENT_STORE", &dir);
+        const NAME: &str = "tests::agent_fake_runner_can_persist_completion_and_failure";
+        if !in_isolated_test(NAME) {
+            let dir = temp_path("agent-runner");
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("CLAWD_AGENT_STORE", &dir);
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("CLAWD_AGENT_STORE").expect("isolated store"));
 
         let completed = execute_agent_with_spawn(
             AgentInput {
@@ -3926,8 +3985,6 @@ mod tests {
         assert!(spawn_error_manifest.contains("\"status\": \"failed\""));
         assert!(spawn_error_manifest.contains("thread creation failed"));
 
-        std::env::remove_var("CLAWD_AGENT_STORE");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4478,32 +4535,31 @@ mod tests {
 
     #[test]
     fn config_reads_and_writes_supported_values() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!(
-            "clawd-config-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        let home = root.join("home");
-        let cwd = root.join("cwd");
-        std::fs::create_dir_all(home.join(".claude")).expect("home dir");
-        std::fs::create_dir_all(cwd.join(".claude")).expect("cwd dir");
-        std::fs::write(
-            home.join(".claude").join("settings.json"),
-            r#"{"verbose":false}"#,
-        )
-        .expect("write global settings");
+        const NAME: &str = "tests::config_reads_and_writes_supported_values";
+        if !in_isolated_test(NAME) {
+            let root = std::env::temp_dir().join(format!(
+                "clawd-config-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos()
+            ));
+            let home = root.join("home");
+            let cwd = root.join("cwd");
+            std::fs::create_dir_all(home.join(".claude")).expect("home dir");
+            std::fs::create_dir_all(cwd.join(".claude")).expect("cwd dir");
+            std::fs::write(
+                home.join(".claude").join("settings.json"),
+                r#"{"verbose":false}"#,
+            )
+            .expect("write global settings");
 
-        let original_home = std::env::var("HOME").ok();
-        let original_claude_home = std::env::var("CLAUDE_CONFIG_HOME").ok();
-        let original_dir = std::env::current_dir().expect("cwd");
-        std::env::set_var("HOME", &home);
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
-        std::env::set_current_dir(&cwd).expect("set cwd");
+            run_isolated_test(NAME, |cmd| {
+                cmd.env("HOME", &home).env_remove("CLAUDE_CONFIG_HOME").current_dir(&cwd);
+            });
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
 
         let get = execute_tool("Config", &json!({"setting": "verbose"})).expect("get config");
         let get_output: serde_json::Value = serde_json::from_str(&get).expect("json");
@@ -4529,17 +4585,6 @@ mod tests {
             execute_tool("Config", &json!({"setting": "nope"})).expect("unknown setting result");
         let unknown_output: serde_json::Value = serde_json::from_str(&unknown).expect("json");
         assert_eq!(unknown_output["success"], false);
-
-        std::env::set_current_dir(&original_dir).expect("restore cwd");
-        match original_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-        match original_claude_home {
-            Some(value) => std::env::set_var("CLAUDE_CONFIG_HOME", value),
-            None => std::env::remove_var("CLAUDE_CONFIG_HOME"),
-        }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4565,36 +4610,41 @@ mod tests {
         assert!(output["stdout"].as_str().expect("stdout").contains('2'));
     }
 
+    #[cfg(unix)]
     #[test]
     fn powershell_runs_via_stub_shell() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = std::env::temp_dir().join(format!(
-            "clawd-pwsh-bin-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("create dir");
-        let script = dir.join("pwsh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-while [ "$1" != "-Command" ] && [ $# -gt 0 ]; do shift; done
-shift
-printf 'pwsh:%s' "$1"
-"#,
-        )
-        .expect("write script");
-        std::process::Command::new("/bin/chmod")
-            .arg("+x")
-            .arg(&script)
-            .status()
-            .expect("chmod");
-        let original_path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{}", dir.display(), original_path));
+        const NAME: &str = "tests::powershell_runs_via_stub_shell";
+        if !in_isolated_test(NAME) {
+            let dir = std::env::temp_dir().join(format!(
+                "clawd-pwsh-bin-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let script = dir.join("pwsh");
+            std::fs::write(
+                &script,
+                r#"#!/bin/sh
+    while [ "$1" != "-Command" ] && [ $# -gt 0 ]; do shift; done
+    shift
+    printf 'pwsh:%s' "$1"
+    "#,
+            )
+            .expect("write script");
+            std::process::Command::new("/bin/chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod");
+            let original_path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&original_path)))
+                .expect("join PATH");
+            run_isolated_test(NAME, |cmd| { cmd.env("PATH", path); });
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
 
         let result = execute_tool(
             "PowerShell",
@@ -4608,9 +4658,6 @@ printf 'pwsh:%s' "$1"
         )
         .expect("PowerShell background should succeed");
 
-        std::env::set_var("PATH", original_path);
-        let _ = std::fs::remove_dir_all(dir);
-
         let output: serde_json::Value = serde_json::from_str(&result).expect("json");
         assert_eq!(output["stdout"], "pwsh:Write-Output hello");
         assert!(output["stderr"].as_str().expect("stderr").is_empty());
@@ -4623,25 +4670,23 @@ printf 'pwsh:%s' "$1"
 
     #[test]
     fn powershell_errors_when_shell_is_missing() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let original_path = std::env::var("PATH").unwrap_or_default();
-        let empty_dir = std::env::temp_dir().join(format!(
-            "clawd-empty-bin-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&empty_dir).expect("create empty dir");
-        std::env::set_var("PATH", empty_dir.display().to_string());
+        const NAME: &str = "tests::powershell_errors_when_shell_is_missing";
+        if !in_isolated_test(NAME) {
+            let empty_dir = std::env::temp_dir().join(format!(
+                "clawd-empty-bin-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&empty_dir).expect("create empty dir");
+            run_isolated_test(NAME, |cmd| { cmd.env("PATH", &empty_dir); });
+            let _ = std::fs::remove_dir_all(empty_dir);
+            return;
+        }
 
         let err = execute_tool("PowerShell", &json!({"command": "Write-Output hello"}))
             .expect_err("PowerShell should fail when shell is missing");
-
-        std::env::set_var("PATH", original_path);
-        let _ = std::fs::remove_dir_all(empty_dir);
 
         assert!(err.contains("PowerShell executable not found"));
     }

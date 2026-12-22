@@ -10,6 +10,136 @@ const activityEl = document.getElementById('activity');
 const messageTemplate = document.getElementById('message-template');
 const wrapCodeCheckbox = document.getElementById('wrap-code');
 
+const imageControls = document.getElementById('image-controls');
+const imageMode = document.getElementById('image-mode');
+const imageUpload = document.getElementById('image-upload');
+const imageReferences = document.getElementById('image-references');
+const imageLibrary = document.getElementById('image-library');
+const imageStatus = document.getElementById('image-status');
+const imageSettings = document.getElementById('image-settings');
+const imageIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const selectedReferences = [];
+let imageFeaturesEnabled = false;
+let visionEnabled = false;
+let imageUploading = false;
+
+async function jsonResponse(response) {
+  let data;
+  try { data = await response.json(); } catch (_) { throw new Error(`HTTP ${response.status}`); }
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+function renderReferences() {
+  imageReferences.replaceChildren();
+  for (const id of selectedReferences) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'reference-tile';
+    button.title = 'Remove reference';
+    const img = document.createElement('img');
+    img.src = '/images/' + id;
+    img.alt = 'Selected image';
+    button.append(img, document.createTextNode('Remove ×'));
+    button.addEventListener('click', () => {
+      selectedReferences.splice(selectedReferences.indexOf(id), 1);
+      renderReferences();
+    });
+    imageReferences.appendChild(button);
+  }
+}
+
+function selectReference(id) {
+  if (!imageFeaturesEnabled || sendButton.disabled || !imageIdPattern.test(id)) return;
+  if (selectedReferences.includes(id)) return;
+  if (selectedReferences.length === 3) {
+    imageStatus.textContent = 'Select at most three reference images.';
+    return;
+  }
+  selectedReferences.push(id);
+  renderReferences();
+  if (imageMode.value === 'generate') imageMode.value = 'edit';
+  updateImageMode();
+}
+
+function updateImageMode() {
+  imageSettings.hidden = !['generate','edit'].includes(imageMode.value);
+  imageStatus.textContent = imageMode.value === 'inspect' && !visionEnabled
+    ? 'Vision requires the matching multimodal projector.' : '';
+}
+
+async function loadImageLibrary() {
+  if (!imageFeaturesEnabled) return;
+  try {
+    const data = await jsonResponse(await fetch('/image-library'));
+    imageLibrary.replaceChildren();
+    for (const id of data.images || []) {
+      if (typeof id !== 'string' || !imageIdPattern.test(id)) continue;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'library-tile';
+      button.title = 'Use as image reference';
+      const img = document.createElement('img');
+      img.src = '/images/' + id;
+      img.alt = 'Local image';
+      img.loading = 'lazy';
+      button.appendChild(img);
+      button.addEventListener('click', () => selectReference(id));
+      imageLibrary.appendChild(button);
+    }
+  } catch (error) { imageStatus.textContent = error.message; }
+}
+
+async function normalizeUpload(file) {
+  if (!['image/png','image/jpeg','image/webp'].includes(file.type)) throw new Error('Choose PNG, JPEG or WebP.');
+  if (file.size > 32 * 1024 * 1024) throw new Error('Source image exceeds 32 MiB.');
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 1536 / bitmap.width, 1536 / bitmap.height,
+      Math.sqrt(1572864 / (bitmap.width * bitmap.height)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return await new Promise((resolve, reject) => canvas.toBlob(blob =>
+      blob ? resolve(blob) : reject(new Error('Could not encode PNG')), 'image/png'));
+  } finally { bitmap.close(); }
+}
+
+imageUpload.addEventListener('change', async () => {
+  if (imageUploading || sendButton.disabled) return;
+  imageUploading = true;
+  sendButton.disabled = true;
+  try {
+    const files = [...imageUpload.files];
+    if (files.length + selectedReferences.length > 3) throw new Error('Select at most three reference images.');
+    for (const file of files) {
+      imageStatus.textContent = 'Uploading ' + file.name;
+      const blob = await normalizeUpload(file);
+      if (blob.size > 12 * 1024 * 1024) throw new Error('Converted PNG exceeds 12 MiB.');
+      const data = await jsonResponse(await fetch('/images/upload', {
+        method:'POST', headers:{'Content-Type':'image/png'}, body:blob
+      }));
+      if (!imageIdPattern.test(data.image_id)) throw new Error('Invalid upload response.');
+      selectedReferences.push(data.image_id);
+      renderReferences();
+    }
+    if (imageMode.value === 'generate') imageMode.value = 'edit';
+    updateImageMode();
+    await loadImageLibrary();
+  } catch (error) { imageStatus.textContent = error.message; }
+  finally { imageUploading = false; sendButton.disabled = false; imageUpload.value = ''; }
+});
+imageMode.addEventListener('change', updateImageMode);
+document.getElementById('refresh-images').addEventListener('click', loadImageLibrary);
+messagesEl.addEventListener('click', event => {
+  const img = event.target.closest?.('img.generated-image');
+  if (img) {
+    const id = (img.getAttribute('src') || '').slice('/images/'.length);
+    selectReference(id);
+  }
+});
+
 const MAX_RECENT_MESSAGES = 10;
 const SUMMARY_TRIGGER_MESSAGES = 14;
 
@@ -68,6 +198,9 @@ function escapeHtml(value) {
 function renderInline(text) {
   let html = escapeHtml(text);
   html = html.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+  // Only render the daemon's restricted, same-origin image artifact URLs.
+  html = html.replace(/!\[Generated image\]\(\/images\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gi,
+    (_, id) => `<a class="generated-image-link" href="/images/${id}" target="_blank" rel="noopener"><img class="generated-image" src="/images/${id}" alt="Generated image" loading="lazy"></a>`);
   return html.replace(/\n/g, '<br>');
 }
 
@@ -419,7 +552,7 @@ function maybeRefreshConversationSummary() {
 function buildRequestPayload(userText) {
   maybeRefreshConversationSummary();
 
-  const recentMessages = state.messages.slice(-MAX_RECENT_MESSAGES);
+  const recentMessages = state.messages.slice(0, -1).slice(-MAX_RECENT_MESSAGES);
   const transcript = [];
 
   if (state.conversationSummary) {
@@ -447,7 +580,7 @@ function buildRequestPayload(userText) {
     model: 'local',
     max_tokens: maxTokens,
     system:
-      'You are Claw, an offline coding assistant. Prefer clear, readable markdown with fenced code blocks. Keep code copy-friendly and well explained. When the user asks to analyze a file, directory, crate, workspace, or source tree, analyze the actual provided local source context and filesystem structure if present. When the user requests a full file rewrite or complete replacement, prefer returning the complete replacement file without unnecessary preamble.',
+      'You are Claw, an offline coding and visual assistant. Use GenerateImage for generation; use EditImage with exact local reference image IDs for edits; use InspectImage for visual analysis when available. Do not claim an image was produced unless a tool returned a real image ID. Prefer clear, readable markdown with fenced code blocks. Keep code copy-friendly and well explained. When the user asks to analyze a file, directory, crate, workspace, or source tree, analyze the actual provided local source context and filesystem structure if present. When the user requests a full file rewrite or complete replacement, prefer returning the complete replacement file without unnecessary preamble.',
     messages: transcript,
     stream: false,
   };
@@ -460,6 +593,15 @@ async function refreshHealth() {
     const data = await response.json();
     daemonStatusEl.textContent = 'OK';
     runnerStatusEl.textContent = data.runner_messages_url || 'Configured';
+    const firstEnable = !imageFeaturesEnabled && data.image_generation_enabled;
+    imageFeaturesEnabled = Boolean(data.image_generation_enabled);
+    visionEnabled = Boolean(data.vision_enabled);
+    imageControls.hidden = !imageFeaturesEnabled;
+    document.getElementById('image-library-panel').hidden = !imageFeaturesEnabled;
+    imageMode.querySelector('option[value="inspect"]').disabled = !visionEnabled;
+    imageMode.querySelector('option[value="chat"]').disabled = Boolean(data.images_only);
+    if (data.images_only && ['chat','inspect'].includes(imageMode.value)) imageMode.value = 'generate';
+    if (firstEnable) { updateImageMode(); await loadImageLibrary(); }
   } catch (error) {
     daemonStatusEl.textContent = 'Down';
     runnerStatusEl.textContent = error.message;
@@ -468,23 +610,50 @@ async function refreshHealth() {
 
 async function submitPrompt(event) {
   event.preventDefault();
+  if (sendButton.disabled || imageUploading) return;
   const text = promptEl.value.trim();
   if (!text) return;
+  const mode = imageFeaturesEnabled ? imageMode.value : 'chat';
+  const references = [...selectedReferences];
+  if (['edit','inspect'].includes(mode) && !references.length) {
+    imageStatus.textContent = 'Attach an image or select one from the library.';
+    return;
+  }
+  let directPayload = {prompt:text};
+  if (mode === 'edit' || mode === 'inspect') directPayload.reference_ids = references;
+  if (mode === 'generate' || mode === 'edit') {
+    const width = Number(document.getElementById('image-width').value);
+    const height = Number(document.getElementById('image-height').value);
+    const steps = Number(document.getElementById('image-steps').value);
+    const seed = document.getElementById('image-seed').value;
+    if (![width,height].every(n => Number.isInteger(n) && n >= 256 && n <= 1536 && n % 32 === 0)
+        || width*height > 1572864 || !Number.isInteger(steps) || steps < 1 || steps > 60
+        || (seed !== '' && (!Number.isInteger(Number(seed)) || Number(seed) < 0 || Number(seed) > 4294967295))) {
+      imageStatus.textContent = 'Use valid multiples of 32, at most 1,572,864 pixels, 1–60 steps and a valid seed.';
+      return;
+    }
+    Object.assign(directPayload,{width,height,steps});
+    if (seed !== '') directPayload.seed = Number(seed);
+  }
+  const contextText = references.length && mode !== 'generate'
+    ? text + '\n\nLocal reference image IDs: ' + references.join(', ') : text;
 
   const userTimestamp = new Date();
   const userMessage = {
     role: 'user',
-    text,
+    text:contextText,
     timestamp: userTimestamp.toISOString(),
     durationMs: null,
   };
 
-  appendMessage('user', text, text, userTimestamp, null, userMessage);
+  appendMessage('user', contextText, contextText, userTimestamp, null, userMessage);
   state.messages.push(userMessage);
 
   promptEl.value = '';
   sendButton.disabled = true;
   sendButton.textContent = 'Working…';
+  imageUpload.disabled = true;
+  imageMode.disabled = true;
 
   const assistantStartedAt = new Date();
   const assistantMessage = {
@@ -516,10 +685,11 @@ async function submitPrompt(event) {
     setActivity('Thinking…');
     phaseTimer = setTimeout(() => setActivity('Generating response…'), 900);
 
-    const response = await fetch('/v1/messages', {
+    const endpoint = mode === 'chat' ? '/v1/messages' : '/image-actions/' + mode;
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildRequestPayload(text)),
+      body: JSON.stringify(mode === 'chat' ? buildRequestPayload(contextText) : directPayload),
     });
 
     const body = await response.json();
@@ -529,7 +699,17 @@ async function submitPrompt(event) {
 
     if (phaseTimer) clearTimeout(phaseTimer);
 
-    const assistantText = responseToDisplay(body) || 'No response text returned.';
+    let assistantText;
+    if (mode === 'generate' || mode === 'edit') {
+      if (!imageIdPattern.test(body.image_id)) throw new Error('Invalid generated image ID.');
+      assistantText = `${mode === 'edit' ? 'Edited' : 'Generated'} image · ${body.width} × ${body.height} · seed ${body.seed}\n\n![Generated image](/images/${body.image_id})`;
+      await loadImageLibrary();
+    } else if (mode === 'inspect') {
+      assistantText = body.text || 'No inspection returned.';
+    } else {
+      assistantText = responseToDisplay(body) || 'No response text returned.';
+      if (assistantText.includes('![Generated image](/images/')) await loadImageLibrary();
+    }
     const assistantCompletedAt = new Date();
     const durationMs = assistantCompletedAt.getTime() - assistantStartedAt.getTime();
 
@@ -543,7 +723,11 @@ async function submitPrompt(event) {
     setActivity('Generating response…');
     pendingAssistant.card.classList.remove('pending');
     pendingAssistant.setTimestamp(assistantCompletedAt, durationMs);
-    await animateAssistantText(pendingAssistant, assistantText, assistantText);
+    if (assistantText.includes('![Generated image](/images/')) {
+      pendingAssistant.update(assistantText, assistantText);
+    } else {
+      await animateAssistantText(pendingAssistant, assistantText, assistantText);
+    }
 
     state.messages.push(assistantMessage);
     setActivity('');
@@ -569,6 +753,8 @@ async function submitPrompt(event) {
   } finally {
     sendButton.disabled = false;
     sendButton.textContent = 'Send';
+    imageMode.disabled = false;
+    imageUpload.disabled = false;
     promptEl.focus();
   }
 }
@@ -583,6 +769,9 @@ promptEl.addEventListener('keydown', (event) => {
 });
 
 clearChatButton.addEventListener('click', () => {
+  if (sendButton.disabled) return;
+  selectedReferences.length = 0;
+  renderReferences();
   state.messages.length = 0;
   state.conversationSummary = '';
   messagesEl.innerHTML = '';

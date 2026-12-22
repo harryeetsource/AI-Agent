@@ -76,10 +76,23 @@ pub use usage::{
     format_usd, pricing_for_model, ModelPricing, TokenUsage, UsageCostEstimate, UsageTracker,
 };
 
+/// Isolate environment-dependent tests without mutating the running test process.
 #[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) fn in_isolated_test(name: &str) -> bool {
+    std::env::var("CLAW_TEST_CHILD").is_ok_and(|value| value == name)
+}
+
+#[cfg(test)]
+pub(crate) fn run_isolated_test(name: &str, configure: impl FnOnce(&mut std::process::Command)) {
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"));
+    child.args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env("CLAW_TEST_CHILD", name);
+    configure(&mut child);
+    let output = child.output().expect("spawn isolated test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("running 1 test") && stdout.contains("1 passed"),
+        "isolated test {name} failed: {}\n{stdout}\n{stderr}", output.status
+    );
 }

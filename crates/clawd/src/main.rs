@@ -9,8 +9,9 @@ use api::{
     ToolChoice, ToolDefinition,
 };
 use axum::{
-    extract::State,
-    http::{header, HeaderValue, StatusCode},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path as RoutePath, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -21,7 +22,7 @@ use rusqlite::{params, Connection};
 use runtime::{ConfigLoader, RuntimeConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tools::GlobalToolRegistry;
+use tools::{GlobalToolRegistry, image_generation};
 use tracing::{error, info};
 
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -33,7 +34,7 @@ const DEFAULT_DB_PATH: &str = "data/knowledge.db";
 const MAX_FALLBACK_FILES: usize = 12;
 const MAX_FALLBACK_FILE_CHARS: usize = 10_000;
 const MAX_FALLBACK_TOTAL_CHARS: usize = 24_000;
-const MAX_TOOL_ROUNDS: usize = 1;
+const MAX_TOOL_ROUNDS: usize = 3;
 const MAX_SUMMARY_FILES: usize = 12;
 const MAX_TOOL_OUTPUT_CHARS: usize = 4000;
 
@@ -60,6 +61,9 @@ struct HealthResponse {
     status: &'static str,
     runner_messages_url: String,
     db_path: String,
+    image_generation_enabled: bool,
+    vision_enabled: bool,
+    images_only: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -126,9 +130,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_path = resolve_db_path();
     ensure_feedback_schema(&db_path)?;
 
-    let http = Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()?;
+    let mut http_builder = Client::builder().connect_timeout(Duration::from_secs(30));
+    if image_generation::enabled() {
+        // The combined image stack uses local loopback servers only.
+        http_builder = http_builder.no_proxy().redirect(reqwest::redirect::Policy::none());
+    }
+    let http = http_builder.build()?;
 
     let (tool_registry, hook_runner) =
         build_tooling_state().map_err(std::io::Error::other)?;
@@ -146,11 +153,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/static/app.js", get(static_app_js))
         .route("/static/styles.css", get(static_styles_css))
         .route("/health", get(health))
+        .route("/images/{id}", get(generated_image))
+        .route("/images/upload", post(upload_image).layer(DefaultBodyLimit::max(image_generation::MAX_UPLOAD_BYTES)))
+        .route("/image-actions/{action}", post(image_action))
+        .route("/image-library", get(image_library))
         .route("/v1/messages", post(messages))
         .route("/feedback", post(feedback))
         .with_state(state);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
+    if image_generation::enabled() && !addr.ip().is_loopback() {
+        return Err(std::io::Error::other("image-enabled clawd must bind to a loopback address").into());
+    }
     info!(%addr, %runner_messages_url, "starting clawd offline daemon");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -316,6 +330,9 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
             status: "ok",
             runner_messages_url: state.runner_messages_url.clone(),
             db_path: state.db_path.display().to_string(),
+            image_generation_enabled: image_generation::enabled(),
+            vision_enabled: image_generation::vision_enabled(),
+            images_only: env::var("CLAW_IMAGES_ONLY").is_ok_and(|v| v == "1"),
         }),
     )
 }
@@ -412,10 +429,95 @@ fn sha256_hex(value: &str) -> String {
     out
 }
 
+async fn generated_image(RoutePath(id): RoutePath<String>) -> Response {
+    match tokio::task::spawn_blocking(move || image_generation::read_generated_png(&id)).await {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        ).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn image_error(status: StatusCode, error: impl Into<String>) -> Response {
+    (status, Json(ErrorResponse { error: error.into() })).into_response()
+}
+
+async fn upload_image(headers: HeaderMap, bytes: Bytes) -> Response {
+    if !image_generation::enabled() {
+        return image_error(StatusCode::SERVICE_UNAVAILABLE, "image features disabled");
+    }
+    if headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some("image/png") {
+        return image_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "upload a PNG with Content-Type image/png");
+    }
+    match tokio::task::spawn_blocking(move || image_generation::upload_png(&bytes)).await {
+        Ok(Ok(image)) => (StatusCode::CREATED, Json(image)).into_response(),
+        Ok(Err(error)) => image_error(StatusCode::BAD_REQUEST, error),
+        Err(error) => image_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+async fn image_action(
+    State(state): State<AppState>, RoutePath(action): RoutePath<String>, Json(input): Json<serde_json::Value>
+) -> Response {
+    if !image_generation::enabled() {
+        return image_error(StatusCode::SERVICE_UNAVAILABLE, "image features disabled");
+    }
+    let tool = match action.as_str() {
+        "generate" => image_generation::TOOL_NAME,
+        "edit" => image_generation::EDIT_TOOL,
+        "inspect" => image_generation::INSPECT_TOOL,
+        _ => return image_error(StatusCode::NOT_FOUND, "unknown image action"),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let input_json = serde_json::to_string(&input).map_err(|e| e.to_string())?;
+        let pre = state.hook_runner.run_pre_tool_use(tool, &input_json);
+        if pre.is_denied() {
+            return Err(format!("image tool denied: {}", pre.messages().join("\n")));
+        }
+        let result = state.tool_registry.execute(tool, &input);
+        let (output, is_error) = match &result {
+            Ok(value) => (value.as_str(), false),
+            Err(error) => (error.as_str(), true),
+        };
+        state.hook_runner.run_post_tool_use(tool, &input_json, output, is_error);
+        result
+    }).await;
+    match result {
+        Ok(Ok(output)) if tool == image_generation::INSPECT_TOOL => {
+            Json(serde_json::json!({"text":output})).into_response()
+        }
+        Ok(Ok(output)) => match serde_json::from_str::<image_generation::ImageResult>(&output) {
+            Ok(result) => Json(result).into_response(),
+            Err(error) => image_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        },
+        Ok(Err(error)) => image_error(StatusCode::BAD_REQUEST, error),
+        Err(error) => image_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+async fn image_library() -> Response {
+    if !image_generation::enabled() {
+        return image_error(StatusCode::SERVICE_UNAVAILABLE, "image features disabled");
+    }
+    match tokio::task::spawn_blocking(image_generation::list_images).await {
+        Ok(Ok(images)) => Json(serde_json::json!({"images":images})).into_response(),
+        Ok(Err(error)) => image_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        Err(error) => image_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
 async fn messages(
     State(state): State<AppState>,
     Json(request): Json<MessageRequest>,
 ) -> impl IntoResponse {
+    if env::var("CLAW_IMAGES_ONLY").is_ok_and(|v| v == "1") {
+        return image_error(StatusCode::SERVICE_UNAVAILABLE, "standalone image mode; use Generate or Edit");
+    }
     match process_message_request(&state, &request).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(error) => {
@@ -822,8 +924,12 @@ async fn process_message_request(
 
     runner_request.stream = false;
 
-    if should_enable_tools(request) && !wants_repo_analysis && !wants_file_fix {
-        let tool_specs = filtered_tool_specs(&state.tool_registry);
+    if (should_enable_tools(request) || image_generation::enabled())
+        && !wants_repo_analysis && !wants_file_fix {
+        let mut tool_specs = filtered_tool_specs(&state.tool_registry);
+        if !should_enable_tools(request) {
+            tool_specs.retain(|tool| image_generation::is_image_tool(&tool.name));
+        }
         if !tool_specs.is_empty() {
             runner_request.tools = Some(tool_specs);
             if runner_request.tool_choice.is_none() {
@@ -878,7 +984,9 @@ async fn process_message_request(
             runner_request.messages.push(assistant_message);
         }
 
+        let mut image_reports = Vec::new();
         for tool_use in tool_uses {
+            let is_image = image_generation::is_image_output_tool(&tool_use.name);
             let tool_input_json = serde_json::to_string(&tool_use.input)?;
 
             let pre = state
@@ -893,12 +1001,33 @@ async fn process_message_request(
                 };
                 (denied_message, true)
             } else {
-                match state.tool_registry.execute(&tool_use.name, &tool_use.input) {
-                    Ok(output) => (output, false),
-                    Err(error) => (error, true),
+                // Native tools are synchronous (including reqwest::blocking).
+                // They must not execute on the async daemon's Tokio worker.
+                let registry = state.tool_registry.clone();
+                let name = tool_use.name.clone();
+                let input = tool_use.input.clone();
+                match tokio::task::spawn_blocking(move || registry.execute(&name, &input)).await {
+                    Ok(Ok(output)) => (output, false),
+                    Ok(Err(error)) => (error, true),
+                    Err(error) => (format!("tool execution failed: {error}"), true),
                 }
             };
 
+            if is_image {
+                let report = if is_error {
+                    format!("Image generation failed: {output}")
+                } else {
+                    match serde_json::from_str::<image_generation::ImageResult>(&output) {
+                        Ok(result) if image_generation::valid_id(&result.image_id) => format!(
+                            "{} image · {} × {} · {} steps · seed {}\n\n![Generated image](/images/{})",
+                            if result.reference_ids.is_empty() { "Generated" } else { "Edited" },
+                            result.width, result.height, result.steps, result.seed, result.image_id
+                        ),
+                        _ => "Image generation returned an invalid result.".to_string(),
+                    }
+                };
+                image_reports.push(OutputContentBlock::Text { text: report });
+            }
             let post = state.hook_runner.run_post_tool_use(
                 &tool_use.name,
                 &tool_input_json,
@@ -921,6 +1050,15 @@ async fn process_message_request(
                 is_error,
             ));
         }
+
+        // Deliver actual image artifacts directly; a second LLM turn is not
+        // needed to invent a description or repeat generation.
+        if !image_reports.is_empty() {
+            let mut final_response = response;
+            final_response.content = image_reports;
+            final_response.stop_reason = Some("end_turn".to_string());
+            return Ok(final_response);
+        }
     }
 
     if wants_repo_analysis {
@@ -933,10 +1071,15 @@ async fn process_message_request(
         }
     }
 
-    Err(std::io::Error::other(format!(
-        "tool loop exceeded {MAX_TOOL_ROUNDS} rounds"
-    ))
-    .into())
+    runner_request.tools = None;
+    runner_request.tool_choice = None;
+    let final_response = call_runner(state, &runner_request).await?;
+    if !extract_tool_uses(&final_response).is_empty() {
+        return Err(std::io::Error::other(format!(
+            "tool loop exceeded {MAX_TOOL_ROUNDS} rounds"
+        )).into());
+    }
+    Ok(final_response)
 }
 
 fn compact_request_history(request: &MessageRequest) -> MessageRequest {

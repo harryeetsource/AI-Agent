@@ -7,9 +7,12 @@ publish.workspace = true
 
 [dependencies]
 api = { path = "../api" }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+uuid = { version = "1", features = ["v4"] }
 plugins = { path = "../plugins" }
 runtime = { path = "../runtime" }
-reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "rustls"] }
+reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }

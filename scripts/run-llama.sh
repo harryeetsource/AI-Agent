@@ -22,4 +22,8 @@ echo "Binary: $SERVER_PATH"
 echo "Model : $MODEL_PATH"
 echo "URL   : http://$HOST:$PORT"
 
-exec "$SERVER_PATH" -m "$MODEL_PATH" --host "$HOST" --port "$PORT" -c "$CONTEXT"
+args=(-m "$MODEL_PATH" --host "$HOST" --port "$PORT" -c "$CONTEXT")
+if [[ -n "${CLAW_LLAMA_GPU_LAYERS:-}" ]]; then
+  args+=(-ngl "$CLAW_LLAMA_GPU_LAYERS")
+fi
+exec "$SERVER_PATH" "${args[@]}"
