@@ -473,3 +473,18 @@ The key startup points are:
 - CLI via `cargo run -p rusty-claude-cli --`
 
 That setup is consistent with the current daemon defaults and the offline rewrite documentation. 
+
+## Local image generation (optional)
+
+See [IMAGE-GENERATION.md](IMAGE-GENERATION.md) for native stable-diffusion.cpp image generation and editing, Windows launch scripts, and Rust-only integration tests. The feature is disabled unless CLAW_IMAGE_ENABLED=1 is set.
+
+### Local image generation, editing and vision (current source revision)
+
+Use [IMAGE-GENERATION.md](IMAGE-GENERATION.md) for the current four-component
+model layout. The web UI supports direct Generate, Edit and Inspect modes,
+attachment upload, persistent local images and the corresponding agent tools.
+The combined Windows launcher accepts the four expected filenames by default;
+it also supports -ImagesOnly without loading a separate conversational model.
+
+This revision includes automated tests but is not yet Rust-compiled or tested
+with real GPU inference in the authoring environment.
